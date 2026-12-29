@@ -51,6 +51,12 @@ function dv_woocommerce_init() {
 }
 add_action( 'plugins_loaded', 'dv_woocommerce_init', 11 );
 
+add_action( 'before_woocommerce_init', function() {
+	if ( class_exists( \Automattic\WooCommerce\Utilities\FeaturesUtil::class ) ) {
+		\Automattic\WooCommerce\Utilities\FeaturesUtil::declare_compatibility( 'custom_order_tables', __FILE__, true );
+	}
+} );
+
 
 /**
  * Add a direct link to the settings page on the plugins screen.
