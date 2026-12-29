@@ -103,6 +103,10 @@ class DV_Gateway extends WC_Payment_Gateway {
 				currency: $order->get_currency(),
 			);
 
+			$order->update_meta_data( '_dv_expected_amount', (string) $order->get_total() );
+			$order->update_meta_data( '_dv_expected_currency', $order->get_currency() );
+			$order->save();
+
 			return [
 				'result'   => 'success',
 				'redirect' => $result->payUrl,
@@ -120,33 +124,82 @@ class DV_Gateway extends WC_Payment_Gateway {
 			wp_die( 'No payload received', 'DV.net Webhook Error', [ 'response' => 400 ] );
 		}
 
+		$signature = isset( $_SERVER['HTTP_X_SIGN'] ) ? (string) $_SERVER['HTTP_X_SIGN'] : '';
+		if ( $signature === '' || empty( $this->apiSecret ) ) {
+			wp_die( 'Missing signature or API secret', 'DV.net Webhook Error', [ 'response' => 400 ] );
+		}
+
 		try {
-			$webhookResponse = new WebhookMapper();
 			$hashChecker = new MerchantUtilsManager();
-			$hashChecker->checkSign(
-				clientSignature: $_SERVER['HTTP_X_SIGN'],
+			if ( ! $hashChecker->checkSign(
+				clientSignature: $signature,
 				clientKey: $this->apiSecret,
-				requestBody: json_decode( $payload ),
-			);
+				requestBody: $payload,
+			) ) {
+				wp_die( 'Invalid signature', 'DV.net Webhook Error', [ 'response' => 403 ] );
+			}
 
+			$decoded = json_decode( $payload, true );
+			if ( ! is_array( $decoded ) ) {
+				wp_send_json_success();
+			}
 
-			$webhookData = $webhookResponse->mapWebhook( json_decode($payload, true) );
+			try {
+				$webhookData = ( new WebhookMapper() )->mapWebhook( $decoded );
+			} catch ( \DvNet\DvNetClient\Exceptions\DvNetInvalidWebhookException $e ) {
+				wp_send_json_success();
+			}
 
-			if ( $webhookData instanceof ConfirmedWebhookResponse ) {
-				$order_id = $webhookData->wallet->storeExternalId;
-				$order    = wc_get_order( $order_id );
+			if (
+				! $webhookData instanceof ConfirmedWebhookResponse
+				|| $webhookData->type !== 'PaymentReceived'
+				|| $webhookData->status !== 'completed'
+			) {
+				wp_send_json_success();
+			}
 
-				if ( ! $order ) {
-					wp_die( 'Order not found', 'DV.net Webhook Error', [ 'response' => 404 ] );
+			$order = wc_get_order( $webhookData->wallet->storeExternalId );
+
+			if ( ! $order || $order->get_payment_method() !== $this->id ) {
+				wp_send_json_success();
+			}
+
+			if ( $order->is_paid() ) {
+				wp_send_json_success();
+			}
+
+			$tx          = $webhookData->transactions;
+			$tx_meta_key = '_dv_tx_' . md5( $tx->txHash . '|' . $tx->bcUniqKey );
+			$inserted    = ! $order->meta_exists( $tx_meta_key );
+
+			if ( $inserted ) {
+				$order->update_meta_data( $tx_meta_key, $tx->amountUsd );
+			}
+
+			$paid = '0';
+			foreach ( $order->get_meta_data() as $meta ) {
+				if ( strpos( $meta->key, '_dv_tx_' ) !== 0 ) {
+					continue;
 				}
+				$paid = bcadd( $paid, (string) $meta->value, 2 );
+			}
 
+			$expected = $order->get_meta( '_dv_expected_amount', true );
+			if ( $expected === '' || $expected === null ) {
+				$expected = (string) $order->get_total();
+			}
+
+			if ( bccomp( $paid, (string) $expected, 2 ) >= 0 ) {
 				$order->payment_complete();
 				$order->add_order_note( 'Payment successfully confirmed via DV.net Webhook.' );
-
-				wp_send_json_success( 'Webhook processed successfully.' );
-			} else {
-				wp_send_json_success( 'Webhook received but not a confirmation. No action taken.' );
+			} elseif ( $inserted ) {
+				$order->add_order_note(
+					sprintf( 'DV.net underpayment: received %s of %s. Order not marked as paid.', $paid, $expected )
+				);
 			}
+
+			$order->save();
+			wp_send_json_success();
 		} catch ( \Exception $e ) {
 			wp_die( 'Webhook processing error: ' . $e->getMessage(), 'DV.net Webhook Error', [ 'response' => 500 ] );
 		}
