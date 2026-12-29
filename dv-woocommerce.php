@@ -3,7 +3,7 @@
  * Plugin Name:         DV WooCommerce Gateway
  * Plugin URI:          https://example.com/
  * Description:         Integration with DV.net payment gateway for WooCommerce.
- * Version:             1.0.1
+ * Version:             1.0.2
  * Author:              Your Name
  * Author URI:          https://example.com/
  * License:             GPLv2 or later
@@ -50,6 +50,12 @@ function dv_woocommerce_init() {
 	} );
 }
 add_action( 'plugins_loaded', 'dv_woocommerce_init', 11 );
+
+add_action( 'before_woocommerce_init', function() {
+	if ( class_exists( \Automattic\WooCommerce\Utilities\FeaturesUtil::class ) ) {
+		\Automattic\WooCommerce\Utilities\FeaturesUtil::declare_compatibility( 'custom_order_tables', __FILE__, true );
+	}
+} );
 
 
 /**
